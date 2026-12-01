@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:19.0
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-keep_alive}
+      POSTGRES_USER: ${POSTGRES_USER:-keep_alive}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the local database}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  postgres_data:
