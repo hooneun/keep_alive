@@ -121,9 +121,18 @@ mod tests {
         http::{Method, Request, StatusCode, header::CONTENT_TYPE},
     };
     use serde_json::{Value, json};
+    use sqlx::PgPool;
     use tower::ServiceExt;
 
     use crate::app;
+
+    async fn json_body(response: axum::response::Response) -> Value {
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+
+        serde_json::from_slice(&body).unwrap()
+    }
 
     #[tokio::test]
     async fn get_health_returns_json_when_database_is_unavailable() {
@@ -147,5 +156,55 @@ mod tests {
         let body = to_bytes(response.into_body(), 1024).await.unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body, json!({ "message": "Database unavailable" }));
+    }
+
+    #[sqlx::test]
+    async fn get_users_returns_list(db: PgPool) {
+        let id: i64 =
+            sqlx::query_scalar("INSERT INTO users (name, email) VALUES ($1, $2) RETURNING id")
+                .bind("List User")
+                .bind("list@example.com")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+
+        let request = Request::get("/users").body(Body::empty()).unwrap();
+        let response = app()
+            .with_state(crate::AppState { db: db })
+            .oneshot(request)
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(response).await,
+            json!([{ "id": id, "name": "List User", "email": "list@example.com"}])
+        )
+    }
+
+    #[sqlx::test]
+    async fn post_users_creates_user_and_duplicate(db: PgPool) {
+        let router = app().with_state(crate::AppState { db });
+        let payload = json!({ "name" : "New User", "email": "new@example.com"});
+        let post_request = || {
+            Request::post("/users")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap()
+        };
+
+        let created = router.clone().oneshot(post_request()).await.unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let user = json_body(created).await;
+        assert!(user["id"].as_i64().is_some());
+        assert_eq!(user["name"], payload["name"]);
+        assert_eq!(user["email"], payload["email"]);
+
+        let duplicate = router.oneshot(post_request()).await.unwrap();
+        assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_body(duplicate).await,
+            json!({ "message": "Email already exists"})
+        );
     }
 }
