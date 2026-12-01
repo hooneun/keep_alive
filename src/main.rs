@@ -1,6 +1,12 @@
-use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, prelude::FromRow};
 
 #[derive(Clone)]
 struct AppState {
@@ -37,7 +43,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn app() -> Router<AppState> {
-    Router::new().route("/health", get(health))
+    Router::new()
+        .route("/health", get(health))
+        .route("/users", get(get_users))
+        .route("/users", post(create_user))
 }
 
 async fn health(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
@@ -50,6 +59,59 @@ async fn health(State(state): State<AppState>) -> (StatusCode, Json<Value>) {
     };
 
     (status, Json(json!({ "message": message })))
+}
+
+#[derive(Debug, Serialize, FromRow)]
+struct User {
+    id: i64,
+    name: String,
+    email: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateUser {
+    name: String,
+    email: String,
+}
+
+async fn create_user(
+    State(state): State<AppState>,
+    Json(payload): Json<CreateUser>,
+) -> Result<(StatusCode, Json<User>), (StatusCode, Json<Value>)> {
+    let user = sqlx::query_as::<_, User>(
+        r#"
+        INSERT INTO users (name, email) VALUES ($1, $2)
+        ON CONFLICT (email) DO NOTHING
+        RETURNING id, name, email
+        "#,
+    )
+    .bind(&payload.name)
+    .bind(&payload.email)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "message": "Failed to create user" })),
+        )
+    })?
+    .ok_or_else(|| {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({ "message": "Email already exists" })),
+        )
+    })?;
+
+    Ok((StatusCode::CREATED, Json(user)))
+}
+
+async fn get_users(State(state): State<AppState>) -> Result<Json<Vec<User>>, StatusCode> {
+    let users = sqlx::query_as::<_, User>("SELECT id, name, email FROM users ORDER BY id DESC")
+        .fetch_all(&state.db)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(users))
 }
 
 #[cfg(test)]
@@ -67,7 +129,7 @@ mod tests {
     async fn get_health_returns_json_when_database_is_unavailable() {
         let request = Request::builder()
             .method(Method::GET)
-            .uri("/")
+            .uri("/health")
             .body(Body::empty())
             .unwrap();
 
